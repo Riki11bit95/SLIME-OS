@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gestione file
+Comment=Sfoglia i tuoi file
+Exec=thunar
+Icon=system-file-manager
+Terminal=false
+Categories=System;

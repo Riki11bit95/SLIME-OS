@@ -1,0 +1,8 @@
+[global]
+wan_if = "auto"
+wg_if = "wg0"
+wg_port = 51820
+ssh_port = 22
+ssh_allow = []
+gui_bind = "0.0.0.0"
+gui_port = 8088

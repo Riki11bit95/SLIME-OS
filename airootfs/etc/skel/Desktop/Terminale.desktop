@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminale
+Comment=Terminale
+Exec=xfce4-terminal
+Icon=utilities-terminal
+Terminal=false
+Categories=System;

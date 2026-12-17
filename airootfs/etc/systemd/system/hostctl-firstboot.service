@@ -1,0 +1,10 @@
+[Unit]
+Description=SlimeOS: genera firewall e web server al primo avvio
+After=caddy.service network-online.target
+ConditionPathExists=!/var/lib/hostctl/applied
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hostctl apply
+ExecStartPost=/usr/bin/touch /var/lib/hostctl/applied
+[Install]
+WantedBy=multi-user.target

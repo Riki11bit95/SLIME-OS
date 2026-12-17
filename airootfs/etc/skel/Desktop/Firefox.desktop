@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox
+Comment=Browser web
+Exec=firefox
+Icon=firefox
+Terminal=false
+Categories=Network;

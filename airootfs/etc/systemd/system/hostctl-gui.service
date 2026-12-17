@@ -1,0 +1,8 @@
+[Unit]
+Description=hostctl web GUI
+After=network-online.target
+[Service]
+ExecStart=/usr/local/bin/hostctl gui
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

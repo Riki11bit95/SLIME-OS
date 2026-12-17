@@ -1,0 +1,51 @@
+#!/bin/bash
+# Installatore: installa il sistema su disco (UEFI). Cancella TUTTO il disco scelto.
+set -euo pipefail
+[ -d /sys/firmware/efi ] || { echo "Serve un avvio UEFI."; exit 1; }
+ping -c1 -W3 archlinux.org >/dev/null 2>&1 || { echo "Serve la connessione a internet (per scaricare i pacchetti)."; exit 1; }
+lsblk -dpno NAME,SIZE,MODEL | grep -v -e '/dev/loop' -e '/dev/sr' || true
+read -rp "Disco da CANCELLARE (es. /dev/sda): " D
+[ -b "$D" ] || { echo "Disco non valido."; exit 1; }
+read -rp "Scrivi SI per cancellare tutto su $D: " C; [ "$C" = SI ] || { echo Annullato; exit 1; }
+read -rp "Nome del computer [slimeos]: " H; H=${H:-slimeos}
+read -rp "Utente amministratore [admin]: " U; U=${U:-admin}
+read -rsp "Password (per $U e root): " PW; echo
+P=$D; [[ $D == *nvme* || $D == *mmcblk* ]] && P="${D}p"
+umount -R /mnt 2>/dev/null || true
+sgdisk --zap-all "$D"; sgdisk -n1:0:+512M -t1:ef00 -n2:0:0 -t2:8300 "$D"; partprobe "$D"; sleep 2
+mkfs.fat -F32 "${P}1"; mkfs.ext4 -F "${P}2"
+mount "${P}2" /mnt; mount --mkdir "${P}1" /mnt/boot
+pacstrap -K /mnt base linux linux-firmware intel-ucode amd-ucode networkmanager openssh sudo nano caddy nftables wireguard-tools fail2ban python \
+  xfce4 lightdm lightdm-gtk-greeter firefox python-pyqt6 polkit-gnome network-manager-applet gvfs mesa xorg-server \
+  papirus-icon-theme gnome-themes-extra ttf-dejavu mousepad file-roller xdg-user-dirs
+genfstab -U /mnt >> /mnt/etc/fstab
+cp -a /opt/os-overlay/. /mnt/
+chmod 755 /mnt/usr/local/bin/*; chmod +x /mnt/etc/skel/Desktop/* /mnt/usr/share/applications/slimehost.desktop
+echo "$H" > /mnt/etc/hostname
+echo "$U:$PW" | arch-chroot /mnt chpasswd 2>/dev/null || { arch-chroot /mnt useradd -m -G wheel "$U"; echo "$U:$PW" | arch-chroot /mnt chpasswd; }
+echo "root:$PW" | arch-chroot /mnt chpasswd
+arch-chroot /mnt /bin/bash -e <<EOF
+id $U >/dev/null 2>&1 || useradd -m -G wheel $U
+ln -sf /usr/share/zoneinfo/Europe/Rome /etc/localtime
+sed -i 's/^#it_IT.UTF-8/it_IT.UTF-8/;s/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen; locale-gen
+echo LANG=it_IT.UTF-8 > /etc/locale.conf; echo KEYMAP=it > /etc/vconsole.conf
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel
+bootctl install
+systemctl enable NetworkManager nftables caddy hostctl-gui hostctl-firstboot lightdm sshd systemd-timesyncd
+EOF
+echo "$U:$PW" | arch-chroot /mnt chpasswd
+mkdir -p /mnt/etc/lightdm/lightdm.conf.d
+printf '[Seat:*]\nautologin-user=%s\nautologin-session=xfce\n' "$U" > /mnt/etc/lightdm/lightdm.conf.d/50-slimeos.conf
+arch-chroot /mnt groupadd -rf autologin; arch-chroot /mnt gpasswd -a "$U" autologin
+UUID=$(blkid -s UUID -o value "${P}2")
+printf 'default os.conf\ntimeout 3\n' > /mnt/boot/loader/loader.conf
+cat > /mnt/boot/loader/entries/os.conf <<EOF
+title $(. /etc/os-release; echo "$NAME")
+linux /vmlinuz-linux
+initrd /intel-ucode.img
+initrd /amd-ucode.img
+initrd /initramfs-linux.img
+options root=UUID=$UUID rw
+EOF
+umount -R /mnt
+echo "Installazione completata. Rimuovi il supporto e riavvia. Al riavvio si apre il desktop di SlimeOS con l'app SlimeHost."

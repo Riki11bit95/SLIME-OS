@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SlimeHost
+Comment=Pubblica siti sul tuo server
+Exec=slimehost
+Icon=/usr/share/pixmaps/slimeos.png
+Terminal=false
+Categories=Network;

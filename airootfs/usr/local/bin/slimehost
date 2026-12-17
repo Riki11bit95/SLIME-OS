@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""SlimeHost: pubblica un file HTML o una cartella sul tuo SlimeOS (usa hostctl tramite pkexec)."""
+import re, subprocess, sys, tomllib, webbrowser
+from pathlib import Path
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                             QMainWindow, QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget)
+CONF = Path("/etc/hostctl/config.toml"); HOSTCTL = "/usr/local/bin/hostctl"
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$"); DOM = re.compile(r"^([a-z0-9-]+\.)+[a-z]{2,63}$")
+QSS = """
+* { color:#e6f2ea; font-size:14px }
+QWidget#root { background:#0b1410 }
+QFrame#card { background:#111d17; border:1px solid #1f3a2c; border-radius:12px }
+QLabel#h { font-size:22px; font-weight:600; color:#39ff14 }
+QLabel#m { color:#8aa396 }
+QLineEdit,QSpinBox,QListWidget { background:#0b1410; border:1px solid #1f3a2c; border-radius:8px; padding:6px }
+QLineEdit:focus,QSpinBox:focus { border:1px solid #39ff14 }
+QPushButton { background:#16271f; border:1px solid #1f3a2c; border-radius:8px; padding:8px 14px }
+QPushButton:hover { border:1px solid #39ff14 }
+QPushButton#go { background:#39ff14; color:#0b1410; font-weight:700; border:none }
+QPushButton#go:hover { background:#7dff63 }
+QRadioButton::indicator { width:14px; height:14px; border-radius:8px; border:1px solid #39ff14 }
+QRadioButton::indicator:checked { background:#39ff14 }
+QListWidget::item { padding:6px } QListWidget::item:selected { background:#1d4630 }
+"""
+
+def my_ip():
+    r = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    return r[0] if r else "127.0.0.1"
+
+def card():
+    f = QFrame(); f.setObjectName("card"); return f
+
+def title(t):
+    l = QLabel(t); l.setObjectName("h"); return l
+
+class Win(QMainWindow):
+    def __init__(s):
+        super().__init__(); s.setWindowTitle("SlimeHost"); s.setWindowIcon(QIcon("/usr/share/pixmaps/slimeos.png")); s.resize(920, 580)
+        root = QWidget(); root.setObjectName("root"); s.setCentralWidget(root)
+        L = QHBoxLayout(root); L.setContentsMargins(20, 20, 20, 20); L.setSpacing(16)
+        a = card(); la = QVBoxLayout(a); la.addWidget(title("I tuoi siti"))
+        s.lst = QListWidget(); la.addWidget(s.lst)
+        row = QHBoxLayout(); b1 = QPushButton("Apri nel browser"); b2 = QPushButton("Rimuovi"); row.addWidget(b1); row.addWidget(b2); la.addLayout(row)
+        b1.clicked.connect(s.open_site); b2.clicked.connect(s.remove)
+        b = card(); lb = QVBoxLayout(b); lb.addWidget(title("Pubblica un sito"))
+        s.name = QLineEdit(); s.name.setPlaceholderText("Nome del sito (es. mio-sito)"); lb.addWidget(s.name)
+        s.src = QLineEdit(); s.src.setReadOnly(True); s.src.setPlaceholderText("Nessun file o cartella scelti"); lb.addWidget(s.src)
+        r = QHBoxLayout(); f = QPushButton("Scegli file HTML…"); d = QPushButton("Scegli cartella…"); r.addWidget(f); r.addWidget(d); lb.addLayout(r)
+        f.clicked.connect(s.pick_file); d.clicked.connect(s.pick_dir)
+        s.rp = QRadioButton("Porta (si apre da IP:porta)"); s.rd = QRadioButton("Dominio (HTTPS automatico)"); s.rp.setChecked(True)
+        s.port = QSpinBox(); s.port.setRange(1024, 65535); s.port.setValue(8081)
+        s.dom = QLineEdit(); s.dom.setPlaceholderText("esempio.it (il DNS deve puntare a questo server)")
+        for w in (s.rp, s.port, s.rd, s.dom): lb.addWidget(w)
+        go = QPushButton("Pubblica"); go.setObjectName("go"); go.clicked.connect(s.publish); lb.addWidget(go)
+        s.msg = QLabel(""); s.msg.setObjectName("m"); s.msg.setWordWrap(True); lb.addWidget(s.msg); lb.addStretch()
+        L.addWidget(a, 1); L.addWidget(b, 1); s.refresh()
+
+    def sites(s):
+        try: return tomllib.loads(CONF.read_text()).get("site", [])
+        except Exception: return []
+
+    def url(s, x, host):
+        return f"https://{x['domains'][0]}" if x.get("domains") else f"http://{host}:{x.get('port')}"
+
+    def refresh(s):
+        s.lst.clear(); ip = my_ip()
+        for x in s.sites(): s.lst.addItem(f"{x['name']}  →  {s.url(x, ip)}")
+
+    def cur(s):
+        i, l = s.lst.currentRow(), s.sites(); return l[i] if 0 <= i < len(l) else None
+
+    def open_site(s):
+        x = s.cur()
+        if x: webbrowser.open(s.url(x, "127.0.0.1"))
+
+    def pick_file(s):
+        p, _ = QFileDialog.getOpenFileName(s, "Scegli un file HTML", str(Path.home()), "HTML (*.html *.htm)")
+        if p: s.src.setText(p)
+
+    def pick_dir(s):
+        p = QFileDialog.getExistingDirectory(s, "Scegli la cartella del sito", str(Path.home()))
+        if p: s.src.setText(p)
+
+    def run(s, *args):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try: r = subprocess.run(["pkexec", HOSTCTL, *args], capture_output=True, text=True)
+        finally: QApplication.restoreOverrideCursor()
+        ok = r.returncode == 0
+        s.msg.setText(("✔ " if ok else "✖ ") + ((r.stdout if ok else r.stderr) or "Operazione annullata").strip()[-400:]); s.refresh()
+
+    def publish(s):
+        n = s.name.text().strip().lower()
+        if not NAME.fullmatch(n): return s.msg.setText("Nome non valido: solo minuscole, numeri e trattini.")
+        if not s.src.text(): return s.msg.setText("Scegli un file HTML o una cartella.")
+        if s.rd.isChecked():
+            d = s.dom.text().strip().lower()
+            if not DOM.fullmatch(d): return s.msg.setText("Dominio non valido.")
+            extra = ["--domain", d]
+        else: extra = ["--port", str(s.port.value())]
+        s.run("site-add", n, s.src.text(), *extra)
+
+    def remove(s):
+        x = s.cur()
+        if x and QMessageBox.question(s, "Rimuovi", f"Rimuovere «{x['name']}»?") == QMessageBox.StandardButton.Yes: s.run("site-del", x["name"])
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv); app.setStyleSheet(QSS); w = Win(); w.show(); sys.exit(app.exec())

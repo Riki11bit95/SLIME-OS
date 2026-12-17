@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""hostctl: genera nftables + Caddy da /etc/hostctl/config.toml. `hostctl gui` = pannello web."""
+import hashlib, hmac, ipaddress, json, os, re, secrets, shutil, subprocess, sys, time, tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+CONF=Path("/etc/hostctl/config.toml"); NFT=Path("/etc/nftables.conf"); CADDYFILE=Path("/etc/caddy/Caddyfile")
+CD=Path("/etc/caddy/conf.d"); WWW=Path("/srv/www"); BK=Path("/var/lib/hostctl/backups"); TOKEN=Path("/etc/hostctl/gui.token")
+NAME=re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
+DOM=re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+def die(m): raise ValueError(m)
+def sh(*c): return subprocess.run(c,text=True,capture_output=True)
+def hp(v,w):
+    try: h,p=v.rsplit(":",1); ipaddress.IPv4Address(h); assert 1<=int(p)<=65535
+    except Exception: die(f"{w}: atteso IPv4:porta, trovato {v!r}")
+def cidr(l):
+    for c in l:
+        try: assert ipaddress.ip_network(c,strict=False).version==4
+        except Exception: die(f"CIDR IPv4 non valido: {c!r}")
+def validate(cfg):
+    g=cfg.setdefault("global",{})
+    g.setdefault("wan_if","auto"); g.setdefault("wg_if","wg0"); g.setdefault("wg_port",51820); g.setdefault("ssh_port",22); g.setdefault("ssh_allow",[])
+    for k in("wan_if","wg_if"):
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}",str(g[k])): die(f"global.{k} non valido")
+    cidr(g["ssh_allow"]); res={80,443,int(g["ssh_port"]),int(g["wg_port"]),int(g.get("gui_port",8088))}; seen=set()
+    for s in cfg.setdefault("site",[]):
+        n=s.get("name","")
+        if not NAME.fullmatch(n) or n in seen: die(f"sito: nome non valido o duplicato: {n!r}")
+        seen.add(n)
+        if s.get("type") not in("static","proxy"): die(f"sito {n}: tipo non valido")
+        if s.get("port"):
+            if not isinstance(s["port"],int) or not 1024<=s["port"]<=65535 or s["port"] in res: die(f"sito {n}: porta non valida o riservata")
+            res.add(s["port"])
+        elif not s.get("domains"): die(f"sito {n}: servono un dominio o una porta")
+        if not all(DOM.fullmatch(d) for d in s.get("domains",[])): die(f"sito {n}: domini non validi")
+        if s["type"]=="proxy": hp(s.get("upstream",""),f"sito {n} upstream")
+    seen=set()
+    for f in cfg.setdefault("forward",[]):
+        n=f.get("name","")
+        if not NAME.fullmatch(n): die(f"forward: nome non valido: {n!r}")
+        if f.get("proto") not in("tcp","udp"): die(f"forward {n}: proto tcp/udp")
+        lp=f.get("listen")
+        if not isinstance(lp,int) or not 1<=lp<=65535 or lp in res: die(f"forward {n}: porta non valida o riservata")
+        if(f["proto"],lp) in seen: die(f"forward {n}: porta duplicata")
+        seen.add((f["proto"],lp)); hp(f.get("to",""),f"forward {n}"); f.setdefault("allow",[]); cidr(f["allow"])
+    return cfg
+def load(): return validate(tomllib.loads(CONF.read_text()))
+def dump(cfg):
+    q=json.dumps; g=cfg["global"]; o=["[global]"]+[f"{k} = {q(v)}" for k,v in g.items()]
+    for t in("site","forward"):
+        for e in cfg.get(t,[]): o+=["",f"[[{t}]]"]+[f"{k} = {q(v)}" for k,v in e.items()]
+    return "\n".join(o)+"\n"
+def wan(g):
+    if g["wan_if"]!="auto": return g["wan_if"]
+    m=re.search(r"dev (\S+)",sh("ip","route","show","default").stdout); return m.group(1) if m else "eth0"
+def src(a): return f"ip saddr {{ {', '.join(a)} }} " if a else ""
+def nft(cfg):
+    g=cfg["global"]; w=wan(g); wg=g["wg_if"]; fw=[]; dn=[]
+    for f in cfg["forward"]:
+        ip,port=f["to"].rsplit(":",1); s=src(f["allow"])
+        dn.append(f'iifname "{w}" {s}{f["proto"]} dport {f["listen"]} dnat to {f["to"]} comment "{f["name"]}"')
+        fw.append(f'iifname "{w}" oifname "{wg}" {s}ip daddr {ip} {f["proto"]} dport {port} ct state new accept comment "{f["name"]}"')
+    j="\n        "
+    sp=", ".join(str(x["port"]) for x in cfg["site"] if x.get("port")); spr=f"tcp dport {{ {sp} }} accept" if sp else ""
+    return f"""# GENERATO DA hostctl
+flush ruleset
+table inet filter {{
+    chain input {{
+        type filter hook input priority filter; policy drop;
+        iif lo accept
+        ct state invalid drop
+        ct state established,related accept
+        ip protocol icmp icmp type {{ echo-request, destination-unreachable, time-exceeded }} limit rate 10/second accept
+        meta l4proto ipv6-icmp accept
+        tcp dport {{ 80, 443 }} accept
+        udp dport 443 accept
+        udp dport {g["wg_port"]} accept
+        {src(g["ssh_allow"])}tcp dport {g["ssh_port"]} ct state new limit rate 30/minute accept
+        tcp dport {g.get("gui_port",8088)} ip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} accept
+        {spr}
+    }}
+    chain forward {{
+        type filter hook forward priority filter; policy drop;
+        ct state invalid drop
+        ct state established,related accept
+        {j.join(fw)}
+    }}
+}}
+table ip nat {{
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+        {j.join(dn)}
+    }}
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "{wg}" ct status dnat masquerade
+    }}
+}}
+"""
+def caddy(s):
+    b=(f"root * {WWW/s['name']/'public'}\n    encode zstd gzip\n    file_server" if s["type"]=="static" else f"reverse_proxy {s['upstream']}")
+    return f"{', '.join(s.get('domains') or []) or ':'+str(s['port'])} {{\n    import hardening\n    {b}\n    log\n}}\n"
+def site_dir(n):
+    u,d=f"www-{n}",WWW/n
+    if sh("id",u).returncode: sh("useradd","--system","--user-group","--no-create-home","--home-dir",str(d),"--shell","/usr/bin/nologin",u)
+    if not d.exists():
+        (d/"public").mkdir(parents=True); (d/"public"/"index.html").write_text(f"<h1>{n}</h1>\n")
+        sh("chown","-R",f"{u}:caddy",str(d)); sh("chmod","2750",str(d),str(d/"public")); sh("chmod","640",str(d/"public"/"index.html"))
+def snap():
+    d=BK/time.strftime("%Y%m%d-%H%M%S"); d.mkdir(parents=True)
+    for p in(CONF,NFT):
+        if p.exists(): shutil.copy2(p,d/p.name)
+    if CD.exists(): shutil.copytree(CD,d/"conf.d")
+    return d
+def restore(d):
+    for n,t in(("config.toml",CONF),("nftables.conf",NFT)):
+        if(d/n).exists(): shutil.copy2(d/n,t)
+    shutil.rmtree(CD,ignore_errors=True)
+    shutil.copytree(d/"conf.d",CD) if(d/"conf.d").exists() else CD.mkdir(parents=True)
+def apply():
+    cfg=load(); BK.mkdir(parents=True,exist_ok=True); d=snap()
+    try:
+        for s in cfg["site"]:
+            if s["type"]=="static": site_dir(s["name"])
+        CD.mkdir(parents=True,exist_ok=True)
+        for o in CD.glob("*.caddy"): o.unlink()
+        for s in cfg["site"]: (CD/f"{s['name']}.caddy").write_text(caddy(s))
+        NFT.write_text(nft(cfg))
+        r=sh("nft","-c","-f",str(NFT))
+        if r.returncode: die("nft: "+r.stderr)
+        r=sh("caddy","validate","--config",str(CADDYFILE),"--adapter","caddyfile")
+        if r.returncode: die("caddy: "+r.stderr)
+    except Exception as e: restore(d); die(f"{e} (ripristinato {d})")
+    r=sh("nft","-f",str(NFT)); sh("systemctl","reload","caddy")
+    return f"Applicato. Backup: {d}"+(f"\n{r.stderr}" if r.returncode else "")
+def rollback():
+    s=sorted(BK.glob("*")); 
+    if not s: die("nessun backup")
+    restore(s[-1]); sh("nft","-f",str(NFT)); sh("systemctl","reload","caddy"); return f"Ripristinato {s[-1]}"
+def commit(cfg):
+    old=CONF.read_text(); CONF.write_text(dump(cfg))
+    try: return apply()
+    except ValueError: CONF.write_text(old); raise
+def site_add(a):
+    n,src=a[0],Path(a[1]); o=dict(zip(a[2::2],a[3::2]))
+    if not NAME.fullmatch(n): die("nome non valido")
+    if not src.exists(): die(f"{src} non esiste")
+    cfg=load(); cfg["site"]=[x for x in cfg["site"] if x["name"]!=n]; e={"name":n,"type":"static"}
+    if "--port" in o: e["port"]=int(o["--port"])
+    elif "--domain" in o: e["domains"]=[o["--domain"].lower()]
+    else: die("indica --port o --domain")
+    cfg["site"].append(e); validate(cfg); site_dir(n); pub=WWW/n/"public"
+    shutil.rmtree(pub); pub.mkdir()
+    if src.is_dir(): shutil.copytree(src,pub,dirs_exist_ok=True)
+    else: shutil.copy2(src,pub/"index.html")
+    d=str(WWW/n); sh("chown","-R",f"www-{n}:caddy",d)
+    sh("find",d,"-type","d","-exec","chmod","2750","{}","+"); sh("find",d,"-type","f","-exec","chmod","640","{}","+")
+    msg=commit(cfg); return msg+"\nSito pubblicato: "+(f"https://{e['domains'][0]}" if "domains" in e else f"http://IP-DEL-SERVER:{e['port']}")
+def site_del(n):
+    cfg=load(); cfg["site"]=[x for x in cfg["site"] if x["name"]!=n]; return commit(cfg)
+def token():
+    if not TOKEN.exists(): TOKEN.write_text(secrets.token_urlsafe(12)); TOKEN.chmod(0o600)
+    return TOKEN.read_text().strip()
+class H(BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def send(self,code,body,ct="application/json"):
+        b=body if isinstance(body,bytes) else json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Type",ct); self.send_header("X-Frame-Options","DENY"); self.end_headers(); self.wfile.write(b)
+    def authed(self): return hmac.compare_digest(self.headers.get("X-Token",""),token())
+    def do_GET(self):
+        if self.path=="/": return self.send(200,PAGE.encode(),"text/html; charset=utf-8")
+        if self.path=="/api/config" and self.authed(): return self.send(200,tomllib.loads(CONF.read_text()))
+        self.send(401,{"error":"token non valido"})
+    def do_POST(self):
+        if not self.authed(): return self.send(401,{"error":"token non valido"})
+        try:
+            if self.path=="/api/save":
+                cfg=validate(json.loads(self.rfile.read(int(self.headers["Content-Length"])))); CONF.write_text(dump(cfg)); msg=apply()
+            elif self.path=="/api/rollback": msg=rollback()
+            else: return self.send(404,{"error":"?"})
+            self.send(200,{"ok":msg})
+        except Exception as e: self.send(400,{"error":str(e)})
+PAGE=r"""<!doctype html><html lang="it"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>hostctl</title>
+<style>:root{--bg:#f3f1ec;--fg:#1d2327;--mut:#5d6870;--ac:#0b6e4f;--ln:#c9c6bd;--bad:#a4281c}
+@media(prefers-color-scheme:dark){:root{--bg:#14181b;--fg:#e6e9ea;--mut:#98a3aa;--ac:#4cc79a;--ln:#2e373d;--bad:#ff8a7a}}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}main{max-width:960px;margin:auto;padding:20px}
+h1{font:600 22px system-ui;margin:0 0 4px}h2{font-size:16px;margin:28px 0 8px;border-bottom:1px solid var(--ln);padding-bottom:4px}
+p.s{color:var(--mut);margin:0 0 12px}input,select,button{font:inherit;color:inherit;background:transparent;border:1px solid var(--ln);border-radius:4px;padding:5px 8px;min-width:0}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--ac)}button{cursor:pointer}button.p{background:var(--ac);color:var(--bg);border-color:var(--ac);font-weight:600}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}label{display:block;font-size:13px;color:var(--mut)}label input{width:100%;box-sizing:border-box;color:var(--fg)}
+.r{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.r input,.r select{flex:1 1 130px}.r button{flex:0 0 auto}
+#m{position:sticky;bottom:0;padding:10px;margin-top:20px;background:var(--bg);border-top:1px solid var(--ln);white-space:pre-wrap}.e{color:var(--bad)}</style>
+<main><h1>hostctl</h1><p class="s">Siti web e port forwarding. Le modifiche valgono solo dopo «Salva e applica».</p>
+<label>Token di accesso (in /etc/hostctl/gui.token) <input id="t" type="password" autocomplete="off"></label> <button onclick="load()">Accedi</button>
+<div id="app" hidden>
+<h2>Rete</h2><div class="g" id="gl"></div>
+<h2>Siti web</h2><p class="s">Statico serve una cartella in /srv/www/nome/public. Proxy inoltra a IP:porta (es. 10.100.0.2:8080). Più domini separati da virgola.</p><div id="sites"></div><button onclick="addS()">Aggiungi sito</button>
+<h2>Port forwarding</h2><p class="s">Porta pubblica del VPS → IP:porta interno. «Solo da» limita le sorgenti (CIDR, separati da virgola; vuoto = tutti).</p><div id="fw"></div><button onclick="addF()">Aggiungi inoltro</button>
+<div id="m"><button class="p" onclick="save()">Salva e applica</button> <button onclick="rb()">Torna al backup precedente</button><div id="o"></div></div></div></main>
+<script>
+let C,$=s=>document.querySelector(s);const G=[["wan_if","Interfaccia pubblica (auto = rilevata)"],["wg_if","Interfaccia WireGuard"],["wg_port","Porta WireGuard"],["ssh_port","Porta SSH"],["ssh_allow","SSH solo da (CIDR)"],["gui_port","Porta pannello"]];
+const H=()=>({"X-Token":$("#t").value,"Content-Type":"application/json"});
+const L=v=>v.split(",").map(x=>x.trim()).filter(Boolean);
+async function load(){let r=await fetch("/api/config",{headers:H()});if(!r.ok)return say("Token non valido",1);C=await r.json();C.site??=[];C.forward??=[];$("#app").hidden=false;draw()}
+function draw(){$("#gl").innerHTML=G.map(([k,n])=>`<label>${n}<input data-g="${k}" value="${[].concat(C.global[k]??"")}"></label>`).join("");
+$("#sites").innerHTML=C.site.map((s,i)=>`<div class="r"><input data-s="${i}.name" value="${s.name}" placeholder="nome"><select data-s="${i}.type"><option value="static"${s.type=="static"?" selected":""}>Statico</option><option value="proxy"${s.type=="proxy"?" selected":""}>Proxy</option></select><input data-s="${i}.domains" value="${s.domains??""}" placeholder="dominio.it"><input data-s="${i}.upstream" value="${s.upstream??""}" placeholder="IP:porta (proxy)"><button onclick="C.site.splice(${i},1);draw()">Elimina</button></div>`).join("");
+$("#fw").innerHTML=C.forward.map((f,i)=>`<div class="r"><input data-f="${i}.name" value="${f.name}" placeholder="nome"><select data-f="${i}.proto"><option${f.proto=="tcp"?" selected":""}>tcp</option><option${f.proto=="udp"?" selected":""}>udp</option></select><input data-f="${i}.listen" type="number" value="${f.listen}" placeholder="porta pubblica"><input data-f="${i}.to" value="${f.to}" placeholder="IP:porta interno"><input data-f="${i}.allow" value="${f.allow}" placeholder="Solo da (CIDR)"><button onclick="C.forward.splice(${i},1);draw()">Elimina</button></div>`).join("")}
+function addS(){sync();C.site.push({name:"",type:"static",domains:[]});draw()}function addF(){sync();C.forward.push({name:"",proto:"tcp",listen:0,to:"",allow:[]});draw()}
+function sync(){document.querySelectorAll("[data-g]").forEach(e=>{let k=e.dataset.g,v=e.value;C.global[k]=k=="ssh_allow"?L(v):/port/.test(k)?+v:v});
+document.querySelectorAll("[data-s]").forEach(e=>{let[i,k]=e.dataset.s.split(".");C.site[i][k]=k=="domains"?L(e.value):e.value;if(k=="upstream"&&!e.value)delete C.site[i].upstream});
+document.querySelectorAll("[data-f]").forEach(e=>{let[i,k]=e.dataset.f.split(".");C.forward[i][k]=k=="allow"?L(e.value):k=="listen"?+e.value:e.value})}
+function say(t,bad){$("#o").className=bad?"e":"";$("#o").textContent=t}
+async function post(u,b){let r=await fetch(u,{method:"POST",headers:H(),body:b});let j=await r.json();say(j.ok||j.error,!r.ok)}
+async function save(){sync();await post("/api/save",JSON.stringify(C));load()}async function rb(){if(confirm("Ripristinare l'ultimo backup?")){await post("/api/rollback");load()}}
+if(location.hash){$("#t").value=location.hash.slice(1);load()}
+</script></html>"""
+def gui():
+    g=load()["global"]; t=token(); print(f"hostctl GUI su :{g.get('gui_port',8088)} - token in {TOKEN}",flush=True)
+    ThreadingHTTPServer((g.get("gui_bind","0.0.0.0"),int(g.get("gui_port",8088))),H).serve_forever()
+if __name__=="__main__":
+    if os.geteuid(): sys.exit("servono privilegi di root")
+    a=sys.argv[1:] or ["apply"]
+    try:
+        if a[0]=="gui": gui()
+        elif a[0]=="apply":
+            if "--dry-run" in a: c=load(); print(nft(c)); [print(caddy(s)) for s in c["site"]]
+            else: print(apply())
+        elif a[0]=="rollback": print(rollback())
+        elif a[0]=="site-add": print(site_add(a[1:]))
+        elif a[0]=="site-del": print(site_del(a[1]))
+        else: sys.exit("uso: hostctl [apply [--dry-run]|rollback|gui]")
+    except ValueError as e: sys.exit(f"hostctl: errore: {e}")
