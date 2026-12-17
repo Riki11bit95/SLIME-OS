@@ -1,0 +1,17 @@
+name: Build SlimeOS ISO
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - run: pacman -Syu --noconfirm git
+      - uses: actions/checkout@v4
+      - run: chmod +x build-iso.sh live/slimeos-install airootfs/usr/local/bin/hostctl && ./build-iso.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slimeos-iso
+          path: out/*.iso
+          compression-level: 0
